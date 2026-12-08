@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"github.com/HdrHistogram/hdrhistogram-go"
 	"io/ioutil"
 	"log"
@@ -18,9 +19,12 @@ type GraphQueryDatapoint struct {
 }
 
 type TestResult struct {
+	TLS         interface{}            `json:"TLS,omitempty"`
+	Environment map[string]interface{} `json:"Environment,omitempty"`
+	Error       string                 `json:"Error,omitempty"`
 
 	// Test Configs
-	resultFormatVersion string `json:"ResultFormatVersion"`
+	ResultFormatVersion string `json:"ResultFormatVersion"`
 	Metadata            string `json:"Metadata"`
 	Clients             uint   `json:"Clients"`
 	MaxRps              uint64 `json:"MaxRps"`
@@ -48,7 +52,7 @@ type TestResult struct {
 }
 
 func NewTestResult(metadata string, clients uint, maxRps uint64) *TestResult {
-	return &TestResult{resultFormatVersion: resultFormatVersion, Metadata: metadata, Clients: clients, MaxRps: maxRps}
+	return &TestResult{ResultFormatVersion: resultFormatVersion, Metadata: metadata, Clients: clients, MaxRps: maxRps}
 }
 
 func (r *TestResult) SetUsedRandomSeed(seed int64) *TestResult {
@@ -62,18 +66,19 @@ func (r *TestResult) FillDurationInfo(startTime time.Time, endTime time.Time, du
 	r.DurationMillis = duration.Milliseconds()
 }
 
-func saveJsonResult(testResult *TestResult, jsonOutputFile string) {
+func saveJsonResult(testResult *TestResult, jsonOutputFile string) error {
 	if jsonOutputFile != "" {
 		file, err := json.MarshalIndent(testResult, "", " ")
 		if err != nil {
-			log.Fatal(err)
+			return fmt.Errorf("save results: %w", err)
 		}
 		log.Printf("Saving JSON results file to %s\n", jsonOutputFile)
 		err = ioutil.WriteFile(jsonOutputFile, file, 0644)
 		if err != nil {
-			log.Fatal(err)
+			return fmt.Errorf("save results: %w", err)
 		}
 	}
+	return nil
 }
 
 func calculateRateMetrics(current, prev int64, took time.Duration) (rate float64) {

@@ -35,12 +35,33 @@ wget -c https://github.com/redis-performance/openstreaming-benchmark/releases/la
 
 ### Installation in a Golang env
 
-To install the benchmark utility with a Go Env do as follow:
+Building requires **Go 1.25 or newer**. The client uses Go's `crypto/tls` and
+rueidis v1.0.79; no OpenSSL installation is needed on the client.
 
-`go get` and then `go install`:
 ```bash
-# Fetch this repo
-go get github.com/redis-performance/openstreaming-benchmark
-cd $GOPATH/src/github.com/redis-performance/openstreaming-benchmark
-make
+git clone https://github.com/redis-performance/openstreaming-benchmark.git
+cd openstreaming-benchmark
+make build
+make test
 ```
+
+## Classical and hybrid TLS on an existing Redis Streams server
+
+For a writable benchmark instance that supports both groups, use the same
+verified certificate and configure one TLS 1.3 suite on the endpoint. This
+example writes a fresh stream prefix for each run. Set `host`, `port`, and `ca`
+to the DNS name, TLS port, and CA file for that instance.
+
+```sh
+run=$(date +%s)
+for group in X25519 X25519MLKEM768; do
+  ./openstreaming-benchmark producer --h "$host" --p "$port" --tls --tls-cacert "$ca" \
+    --tls-version TLSv1.3 --tls-groups "$group" --tls-ciphersuites TLS_AES_128_GCM_SHA256 \
+    --stream-prefix "tls-bench-$run-$group-" --c 1 --n 1000 --json-out-file "$group.json"
+done
+```
+
+Check the first negotiated group and suite, full handshake count, and sample
+count before comparing the latency tails. See [TLS handshake benchmarks](docs/tls-benchmarks.md) for verified TLS/mTLS,
+matched classical/hybrid commands against an existing server, result semantics,
+and integration tests.

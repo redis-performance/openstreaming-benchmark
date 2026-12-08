@@ -8,15 +8,16 @@ import (
 	"fmt"
 	"github.com/HdrHistogram/hdrhistogram-go"
 	"github.com/pingcap/go-ycsb/pkg/generator"
-	"github.com/rueian/rueidis"
+	"github.com/redis/rueidis"
 	"github.com/spf13/cobra"
 	"golang.org/x/time/rate"
-	"log"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -24,6 +25,7 @@ import (
 var totalCommands uint64
 var totalMessages uint64
 var totalErrors uint64
+var totalRedisErrors uint64
 var latencies *hdrhistogram.Histogram
 var latenciesTick *hdrhistogram.Histogram
 
@@ -35,13 +37,14 @@ type datapoint struct {
 	durationMs       int64
 	commandsIssued   []int
 	processedEntries int
+	redisError       bool
 }
 
-func stringWithCharset(length int, charset string) string {
+func stringWithCharset(length int, charset string, rng *rand.Rand) string {
 
 	b := make([]byte, length)
 	for i := range b {
-		b[i] = charset[rand.Intn(len(charset))]
+		b[i] = charset[rng.Intn(len(charset))]
 	}
 	return string(b)
 }
@@ -51,7 +54,14 @@ var producerCmd = &cobra.Command{
 	Use:   "producer",
 	Short: "Producer workload doing the actual data ingestion of streams.",
 	Long:  `.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+		transport, err := transportFromFlags(cmd)
+		if err != nil {
+			return err
+		}
+		totalCommands, totalMessages, totalErrors, totalRedisErrors = 0, 0, 0, 0
+		var testResult *TestResult
+		defer finishRun(cmd, transport, &testResult, &runErr)
 		host, _ := cmd.Flags().GetString("h")
 		port, _ := cmd.Flags().GetInt("p")
 		dataLen, _ := cmd.Flags().GetInt("d")
@@ -64,11 +74,10 @@ var producerCmd = &cobra.Command{
 		nClients, _ := cmd.Flags().GetUint64("c")
 		auth, _ := cmd.Flags().GetString("a")
 		verbose, _ := cmd.Flags().GetBool("verbose")
-		seed, _ := cmd.Flags().GetInt64("seed")
+		seed, _ := cmd.Flags().GetInt64("random-seed")
 		nameserver, _ := cmd.Flags().GetString("nameserver")
 		streamPrefix, _ := cmd.Flags().GetString("stream-prefix")
 		betweenClientsDelay, _ := cmd.Flags().GetDuration("between-clients-duration")
-		jsonOutFile, _ := cmd.Flags().GetString("json-out-file")
 		clientKeepAlive, _ := cmd.Flags().GetDuration("client-keep-alive-time")
 		loop, _ := cmd.Flags().GetBool("loop")
 		readBufferEachConn, _ := cmd.Flags().GetInt("read-buffer-each-conn")
@@ -76,15 +85,32 @@ var producerCmd = &cobra.Command{
 		pprofPort, _ := cmd.Flags().GetInt64("pprof-port")
 		waitReplicas, _ := cmd.Flags().GetInt("wait-replicas")
 		waitReplicasMs, _ := cmd.Flags().GetInt("wait-replicas-timeout-ms")
-		if nClients > uint64(keyspaceLen) {
-			log.Fatalf("The number of clients needs to be smaller or equal to the number of streams")
+		if nClients == 0 || keyspaceLen < 1 || nClients > uint64(keyspaceLen) {
+			return fmt.Errorf("the number of clients needs to be smaller or equal to the number of streams")
 		}
-		ctx := context.Background()
+		ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt)
+		defer cancel()
 
-		ips := resolveHostnames(nameserver, host, ctx)
+		ips, err := resolveHostnames(nameserver, host, ctx)
+		if err != nil {
+			return err
+		}
 
 		// a WaitGroup for the goroutines to tell us they've stopped
 		wg := sync.WaitGroup{}
+		var clients []rueidis.Client
+		defer func() {
+			cancel()
+			for _, client := range clients {
+				client.Close()
+			}
+			wg.Wait()
+		}()
+		testTime, _ := cmd.Flags().GetDuration("test-time")
+		if testTime > 0 {
+			timer := time.AfterFunc(testTime, cancel)
+			defer timer.Stop()
+		}
 
 		go func() {
 			http.ListenAndServe(fmt.Sprintf(":%d", pprofPort), nil)
@@ -111,7 +137,8 @@ var producerCmd = &cobra.Command{
 		client_update_tick := 1
 		latencies = hdrhistogram.New(1, 90000000, 3)
 		latenciesTick = hdrhistogram.New(1, 90000000, 3)
-		value := stringWithCharset(dataLen, charset)
+		value := stringWithCharset(dataLen, charset, rand.New(rand.NewSource(seed)))
+		addressRand := rand.New(rand.NewSource(seed))
 		datapointsChan := make(chan datapoint, numberRequests)
 		startT := time.Now()
 		for clientId := 0; uint64(clientId) < nClients; clientId++ {
@@ -119,28 +146,35 @@ var producerCmd = &cobra.Command{
 			clientStreamStart := (clientId * streamsPerClient) + 1
 			clientStreamEnd := (clientId + 1) * streamsPerClient
 			gen := generator.NewZipfianWithRange(int64(clientStreamStart), int64(clientStreamEnd), float64(0.99))
-			wg.Add(1)
-			connectionStr := fmt.Sprintf("%s:%d", ips[rand.Int63n(int64(len(ips)))], port)
+			connectionStr := net.JoinHostPort(ips[addressRand.Int63n(int64(len(ips)))].String(), strconv.Itoa(port))
 			if verbose {
 				fmt.Printf("Using connection string %s for client %d\n", connectionStr, clientId)
 			}
 
 			blockingPoolSize := 1
-			client := getClientWithOptions(connectionStr, auth, blockingPoolSize, readBufferEachConn, writeBufferEachConn, clientKeepAlive)
-			defer client.Close()
+			client, err := transport.getClientWithOptions(connectionStr, auth, blockingPoolSize, readBufferEachConn, writeBufferEachConn, clientKeepAlive)
+			if err != nil {
+				return fmt.Errorf("connect: %w", err)
+			}
+			clients = append(clients, client)
 
-			go benchmarkRoutine(client, streamPrefix, value, datapointsChan, samplesPerClient, &wg, useRateLimiter, rateLimiter, gen, randSource, streamMaxlen, streamMaxlenExpireSeconds, loop, waitReplicas, waitReplicasMs)
+			wg.Add(1)
+			go benchmarkRoutine(ctx, client, streamPrefix, value, datapointsChan, samplesPerClient, &wg, useRateLimiter, rateLimiter, gen, randSource, streamMaxlen, streamMaxlenExpireSeconds, loop, waitReplicas, waitReplicasMs)
 
 			// delay the creation for each additional client
 			time.Sleep(betweenClientsDelay)
 		}
 
+		go func() { wg.Wait(); close(datapointsChan) }()
+
 		// listen for C-c
 		c := make(chan os.Signal, 1)
 		signal.Notify(c, os.Interrupt)
+		defer signal.Stop(c)
 
 		tick := time.NewTicker(time.Duration(client_update_tick) * time.Second)
-		closed, _, duration, totalMessages, messageRateTs, percentilesTs, cmdRateTs := updateCLI(tick, c, numberRequests, loop, datapointsChan)
+		defer tick.Stop()
+		_, _, duration, totalMessages, messageRateTs, percentilesTs, cmdRateTs := updateCLI(ctx, tick, c, numberRequests, loop, datapointsChan)
 		messageRate := float64(totalMessages) / float64(duration.Seconds())
 		avgMs := float64(latencies.Mean()) / 1000.0
 		p50IngestionMs := float64(latencies.ValueAtQuantile(50.0)) / 1000.0
@@ -156,29 +190,34 @@ var producerCmd = &cobra.Command{
 		fmt.Printf("    %9s %9s %9s %9s\n", "avg", "p50", "p95", "p99")
 		fmt.Printf("    %9.3f %9.3f %9.3f %9.3f\n", avgMs, p50IngestionMs, p95IngestionMs, p99IngestionMs)
 
-		testResult := NewTestResult("", uint(nClients), uint64(rps))
+		testResult = NewTestResult("", uint(nClients), uint64(rps))
 		testResult.FillDurationInfo(startT, endT, duration)
 		testResult.OverallClientLatencies = percentilesTs
 		testResult.OverallQueryRates = messageRateTs
 		testResult.CmdRateTs = cmdRateTs
 		_, overallLatencies := generateLatenciesMap(latencies, duration)
 		testResult.Totals = overallLatencies
-		saveJsonResult(testResult, jsonOutFile)
-		if closed {
-			return
-		}
+		testResult.Totals["commands"] = float64(totalCommands)
+		testResult.Totals["messages"] = float64(totalMessages)
+		testResult.Totals["errors"] = float64(totalErrors)
+		testResult.Totals["redis_errors"] = float64(totalRedisErrors)
+		testResult.SetUsedRandomSeed(seed)
+		return nil
 
 	},
 }
 
-func benchmarkRoutine(client rueidis.Client, streamPrefix, value string, datapointsChan chan datapoint, samplesPerClient uint64, wg *sync.WaitGroup, useRateLimiter bool, rateLimiter *rate.Limiter, gen *generator.Zipfian, randSource *rand.Rand, streamMaxlen int64, streamMaxlenExpireSeconds int64, loop bool, waitReplicas, waitReplicasMs int) {
+func benchmarkRoutine(ctx context.Context, client rueidis.Client, streamPrefix, value string, datapointsChan chan datapoint, samplesPerClient uint64, wg *sync.WaitGroup, useRateLimiter bool, rateLimiter *rate.Limiter, gen *generator.Zipfian, randSource *rand.Rand, streamMaxlen int64, streamMaxlenExpireSeconds int64, loop bool, waitReplicas, waitReplicasMs int) {
 	streamMessages := make(map[int64]int64, 0)
 	defer wg.Done()
 	for i := 0; uint64(i) < samplesPerClient || loop; i++ {
-		ctx := context.Background()
+		if ctx.Err() != nil {
+			return
+		}
 		if useRateLimiter {
-			r := rateLimiter.ReserveN(time.Now(), int(1))
-			time.Sleep(r.Delay())
+			if err := rateLimiter.Wait(ctx); err != nil {
+				return
+			}
 		}
 		var streamId int64
 		var err error = nil
@@ -186,6 +225,9 @@ func benchmarkRoutine(client rueidis.Client, streamPrefix, value string, datapoi
 		var counter int64 = streamMaxlen
 		cmdsIssued := make([]int, 0, 1)
 		for counter >= streamMaxlen {
+			if ctx.Err() != nil {
+				return
+			}
 			streamId = gen.Next(randSource)
 			counterV, found := streamMessages[streamId]
 			keyname = fmt.Sprintf("%s%d", streamPrefix, streamId)
@@ -237,7 +279,15 @@ func benchmarkRoutine(client rueidis.Client, streamPrefix, value string, datapoi
 		}
 		duration := endT.Sub(startT)
 		streamMessages[streamId] = counter
-		datapointsChan <- datapoint{!(err != nil), duration.Microseconds(), cmdsIssued, 1}
+		processed := 0
+		if err == nil {
+			processed = 1
+		}
+		select {
+		case datapointsChan <- datapoint{err == nil, duration.Microseconds(), cmdsIssued, processed, isRedisError(err)}:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

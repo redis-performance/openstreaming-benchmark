@@ -15,7 +15,7 @@ go get -t -v ./...
 make build
 ```
 
-The compiled binary lands at `./openstreaming-benchmark` in the repo root. Requires **Go 1.19+** (see `go.mod`). No other runtime dependencies — connect the tool to an already-running Redis or compatible streaming backend at test time.
+The compiled binary lands at `./openstreaming-benchmark` in the repo root. Requires **Go 1.25+** (see `go.mod`). No other runtime dependencies — connect the tool to an already-running Redis or compatible streaming backend at test time.
 
 ## Branch naming
 

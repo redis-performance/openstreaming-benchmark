@@ -2,11 +2,14 @@ package cmd
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
-	"github.com/rueian/rueidis"
-	"log"
+	"github.com/redis-performance/openstreaming-benchmark/internal/tlsbench"
+	"github.com/redis/rueidis"
 	"net"
 	"os"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,7 +30,7 @@ const (
 	DefaultWriteBuffer int = 2 << 13
 )
 
-func getClientWithOptions(connectionStr, auth string, blockingPoolSize, readBufferEachConn, writeBufferEachConn int, clientKeepAlive time.Duration) rueidis.Client {
+func (r *clientTransport) getClientWithOptions(connectionStr, auth string, blockingPoolSize, readBufferEachConn, writeBufferEachConn int, clientKeepAlive time.Duration) (rueidis.Client, error) {
 	clientOptions := rueidis.ClientOption{
 		InitAddress:         []string{connectionStr},
 		Password:            auth,
@@ -41,15 +44,49 @@ func getClientWithOptions(connectionStr, auth string, blockingPoolSize, readBuff
 		WriteBufferEachConn: writeBufferEachConn,
 	}
 	clientOptions.Dialer.KeepAlive = clientKeepAlive
-	client, err := rueidis.NewClient(clientOptions)
-	if err != nil {
-		panic(err)
+	if r != nil && r.recorder != nil {
+		clientOptions.TLSConfig = r.config
+		clientOptions.DialCtxFn = func(ctx context.Context, address string, d *net.Dialer, cfg *tls.Config) (net.Conn, error) {
+			return r.recorder.Dial(ctx, "tcp", address, d, cfg)
+		}
 	}
-	return client
+	client, err := rueidis.NewClient(clientOptions)
+	if err == nil && r != nil {
+		r.metadataOnce.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			info, infoErr := client.Do(ctx, client.B().Info().Section("server").Build()).ToString()
+			r.server = map[string]string{}
+			if infoErr != nil {
+				r.server["info_error"] = infoErr.Error()
+				return
+			}
+			for _, line := range strings.Split(info, "\n") {
+				key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+				if ok {
+					r.server[key] = value
+				}
+			}
+		})
+	}
+	return client, err
 }
 
-func resolveHostnames(nameserver, host string, ctx context.Context) []net.IP {
-	ips := make([]net.IP, 0)
+type clientTransport struct {
+	config       *tls.Config
+	recorder     *tlsbench.Recorder
+	metadataOnce sync.Once
+	server       map[string]string
+}
+
+func isRedisError(err error) bool {
+	_, ok := rueidis.IsRedisErr(err)
+	return ok && err != rueidis.Nil
+}
+
+func resolveHostnames(nameserver, host string, ctx context.Context) ([]net.IP, error) {
+	var ips []net.IP
+	var err error
 	if nameserver != "" {
 		fmt.Printf("Using %s to resolve hostname %s\n", nameserver, host)
 		r := &net.Resolver{
@@ -61,19 +98,19 @@ func resolveHostnames(nameserver, host string, ctx context.Context) []net.IP {
 				return d.DialContext(ctx, network, nameserver)
 			},
 		}
-		ips, _ = r.LookupIP(context.Background(), "ip", host)
+		ips, err = r.LookupIP(ctx, "ip", host)
 	} else {
-		ips, _ = net.LookupIP(host)
+		ips, err = net.DefaultResolver.LookupIP(ctx, "ip", host)
 	}
 	if len(ips) < 1 {
-		log.Fatalf("Failed to resolve %s to any IP", host)
+		return nil, fmt.Errorf("resolve %s: no IP addresses (%v)", host, err)
 	}
 
 	fmt.Printf("IPs %v\n", ips)
-	return ips
+	return ips, nil
 }
 
-func updateCLI(tick *time.Ticker, c chan os.Signal, message_limit uint64, loop bool, datapointsChan chan datapoint) (bool, time.Time, time.Duration, uint64, []float64, []map[string]float64, map[string][]int) {
+func updateCLI(ctx context.Context, tick *time.Ticker, c chan os.Signal, message_limit uint64, loop bool, datapointsChan chan datapoint) (bool, time.Time, time.Duration, uint64, []float64, []map[string]float64, map[string][]int) {
 	ALL_COMMANDS := []int{
 		XREADGROUP,
 		XADD,
@@ -109,23 +146,43 @@ func updateCLI(tick *time.Ticker, c chan os.Signal, message_limit uint64, loop b
 	cmdRateTs := map[string][]int{}
 	cmdRateTick := make([]int, len(ALL_COMMANDS), len(ALL_COMMANDS))
 	percentilesTs := []map[string]float64{}
-	var dp datapoint
+	finish := func() (bool, time.Time, time.Duration, uint64, []float64, []map[string]float64, map[string][]int) {
+		totalCommands += currentCommandCount
+		totalMessages += currentMessageCount
+		totalErrors += currentErr
+		took := time.Since(prevTime)
+		if currentCommandCount > 0 {
+			messageRateTs = append(messageRateTs, float64(currentMessageCount)/took.Seconds())
+			_, lat := generateLatenciesMap(latenciesTick, took)
+			percentilesTs = append(percentilesTs, lat)
+			for i, count := range cmdRateTick {
+				cmdRateTs[ALL_COMMANDS_STR[i]] = append(cmdRateTs[ALL_COMMANDS_STR[i]], count)
+			}
+		}
+		return true, start, time.Since(start), totalMessages, messageRateTs, percentilesTs, cmdRateTs
+	}
 	fmt.Printf("%26s %7s %25s %25s %25s %7s %25s %25s %25s\n", "Test time", " ", "Total Commands", "Total Messages", "Total Errors", "", "Command Rate", "Message Rate", "p50 lat. (msec)")
 	for {
 		select {
-		case dp = <-datapointsChan:
+		case dp, ok := <-datapointsChan:
 			{
-				currentCommandCount++
+				if !ok {
+					return finish()
+				}
+				currentCommandCount += uint64(len(dp.commandsIssued))
+				for _, cmdType := range dp.commandsIssued {
+					cmdRateTick[cmdType]++
+				}
 				// in case of blocking commands that did not processed entries we don't really account it
 				if dp.processedEntries > 0 {
 					latencies.RecordValue(dp.durationMs)
 					latenciesTick.RecordValue(dp.durationMs)
 					currentMessageCount += uint64(dp.processedEntries)
-					for _, cmdType := range dp.commandsIssued {
-						cmdRateTick[cmdType]++
-					}
 				}
 				// in all cases we check for errors
+				if dp.redisError {
+					totalRedisErrors++
+				}
 				if !dp.success {
 					currentErr++
 				}
@@ -156,9 +213,6 @@ func updateCLI(tick *time.Ticker, c chan os.Signal, message_limit uint64, loop b
 
 				p50 := float64(latencies.ValueAtQuantile(50.0)) / 1000.0
 
-				if prevMessageCount == 0 && totalMessages != 0 {
-					start = time.Now()
-				}
 				if totalMessages != 0 {
 					messageRateTs = append(messageRateTs, messageRate)
 					_, perTickLatencies := generateLatenciesMap(latenciesTick, took)
@@ -187,9 +241,11 @@ func updateCLI(tick *time.Ticker, c chan os.Signal, message_limit uint64, loop b
 				break
 			}
 
+		case <-ctx.Done():
+			return finish()
 		case <-c:
 			fmt.Println("\nreceived Ctrl-c - shutting down")
-			return true, start, time.Since(start), totalMessages, messageRateTs, percentilesTs, cmdRateTs
+			return finish()
 		}
 	}
 }

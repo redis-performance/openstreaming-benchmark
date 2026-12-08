@@ -54,6 +54,15 @@ func Execute() {
 }
 
 func init() {
+	rootCmd.PersistentFlags().Bool("tls", false, "Enable verified TLS and handshake measurements.")
+	rootCmd.PersistentFlags().String("tls-cacert", "", "CA PEM file (default: system roots).")
+	rootCmd.PersistentFlags().String("tls-cert", "", "Client certificate PEM file for mTLS.")
+	rootCmd.PersistentFlags().String("tls-key", "", "Client private key PEM file for mTLS.")
+	rootCmd.PersistentFlags().String("tls-server-name", "", "Certificate hostname and SNI (default: --h).")
+	rootCmd.PersistentFlags().String("tls-groups", "", "Strict TLS named groups, e.g. X25519 or X25519MLKEM768; empty uses Go defaults.")
+	rootCmd.PersistentFlags().String("tls-version", "", "Exact TLS version: TLSv1.3 (or TLSv1.2 for ordinary TLS); empty uses Go defaults.")
+	rootCmd.PersistentFlags().String("tls-ciphersuites", "", "Expected negotiated TLS 1.3 suite; mismatch fails the connection.")
+	rootCmd.PersistentFlags().String("tls-percentiles", "", "Handshake latency percentiles; tails with too few samples are reported as unavailable.")
 	rootCmd.PersistentFlags().String("h", "127.0.0.1", "Server hostname.")
 	rootCmd.PersistentFlags().Int("p", 6379, "Server port.")
 	rootCmd.PersistentFlags().Int("rps", 0, "Max rps. If 0 no limit is applied and the DB is stressed up to maximum.")

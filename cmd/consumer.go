@@ -8,15 +8,18 @@ import (
 	"fmt"
 	"github.com/HdrHistogram/hdrhistogram-go"
 	"github.com/pingcap/go-ycsb/pkg/generator"
-	"github.com/rueian/rueidis"
+	"github.com/redis/rueidis"
 	"github.com/schollz/progressbar/v3"
 	"github.com/spf13/cobra"
 	"golang.org/x/time/rate"
 	"math/rand"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -26,9 +29,15 @@ var consumerCmd = &cobra.Command{
 	Use:   "consumer",
 	Short: "Consumer workload.",
 	Long:  `.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+		transport, err := transportFromFlags(cmd)
+		if err != nil {
+			return err
+		}
+		totalCommands, totalMessages, totalErrors, totalRedisErrors = 0, 0, 0, 0
+		var testResult *TestResult
+		defer finishRun(cmd, transport, &testResult, &runErr)
 		host, _ := cmd.Flags().GetString("h")
-		jsonOutFile, _ := cmd.Flags().GetString("json-out-file")
 		port, _ := cmd.Flags().GetInt("p")
 		readBufferEachConn, _ := cmd.Flags().GetInt("read-buffer-each-conn")
 		writeBufferEachConn, _ := cmd.Flags().GetInt("write-buffer-each-conn")
@@ -41,7 +50,7 @@ var consumerCmd = &cobra.Command{
 		auth, _ := cmd.Flags().GetString("a")
 		verbose, _ := cmd.Flags().GetBool("verbose")
 		loop, _ := cmd.Flags().GetBool("loop")
-		seed, _ := cmd.Flags().GetInt64("seed")
+		seed, _ := cmd.Flags().GetInt64("random-seed")
 		nameserver, _ := cmd.Flags().GetString("nameserver")
 		streamPrefix, _ := cmd.Flags().GetString("stream-prefix")
 		betweenClientsDelay, _ := cmd.Flags().GetDuration("between-clients-duration")
@@ -50,12 +59,32 @@ var consumerCmd = &cobra.Command{
 		rps, _ := cmd.Flags().GetInt("rps")
 		rpsBurst, _ := cmd.Flags().GetInt("rps-burst")
 
-		ctx := context.Background()
-		ips := resolveHostnames(nameserver, host, ctx)
+		if keyspaceLen < 1 || nConsumersPerStreamMin < 1 || nConsumersPerStreamMax < nConsumersPerStreamMin {
+			return fmt.Errorf("streams and consumer counts must be positive, with min <= max")
+		}
+		ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt)
+		defer cancel()
+		ips, err := resolveHostnames(nameserver, host, ctx)
+		if err != nil {
+			return err
+		}
 
 		//stopChan := make(chan struct{})
 		// a WaitGroup for the goroutines to tell us they've stopped
 		wg := sync.WaitGroup{}
+		var clients []rueidis.Client
+		defer func() {
+			cancel()
+			for _, client := range clients {
+				client.Close()
+			}
+			wg.Wait()
+		}()
+		testTime, _ := cmd.Flags().GetDuration("test-time")
+		if testTime > 0 {
+			timer := time.AfterFunc(testTime, cancel)
+			defer timer.Stop()
+		}
 		go func() {
 			http.ListenAndServe(fmt.Sprintf(":%d", pprofPort), nil)
 		}()
@@ -90,13 +119,12 @@ var consumerCmd = &cobra.Command{
 			progressSize += consumersPerStream[i]
 		}
 		datapointsChan := make(chan datapoint, numberRequests)
-		fmt.Printf("Setting up the consumer groups. On total we will have %d connections.\n", progressSize)
+		fmt.Printf("Setting up the consumer groups. On total we will have %d consumer routines.\n", progressSize)
 		bar := progressbar.Default(int64(progressSize))
 		startT := time.Now()
 		for streamId := 1; int64(streamId) <= keyspaceLen; streamId++ {
 			consumersForStream := consumersPerStream[streamId-1]
-			ctx := context.Background()
-			connectionStr := fmt.Sprintf("%s:%d", ips[rand.Int63n(int64(len(ips)))], port)
+			connectionStr := net.JoinHostPort(ips[randSource.Int63n(int64(len(ips)))].String(), strconv.Itoa(port))
 			keyname := fmt.Sprintf("%s%d", streamPrefix, streamId)
 			groupname := fmt.Sprintf("streamgroup:%s%d", streamPrefix, streamId)
 			if verbose {
@@ -104,17 +132,24 @@ var consumerCmd = &cobra.Command{
 			}
 
 			blockingPoolSize := int(consumersForStream)
-			client := getClientWithOptions(connectionStr, auth, blockingPoolSize, readBufferEachConn, writeBufferEachConn, clientKeepAlive)
+			client, err := transport.getClientWithOptions(connectionStr, auth, blockingPoolSize, readBufferEachConn, writeBufferEachConn, clientKeepAlive)
+			if err != nil {
+				return fmt.Errorf("connect: %w", err)
+			}
+			clients = append(clients, client)
 
 			// ensure we destroy the group before starting
-			err := client.Do(ctx, client.B().XgroupDestroy().Key(keyname).Group(groupname).Build()).Error()
+			_ = client.Do(ctx, client.B().XgroupDestroy().Key(keyname).Group(groupname).Build()).Error()
 			err = client.Do(ctx, client.B().XgroupCreate().Key(keyname).Group(groupname).Id("0").Mkstream().Build()).Error()
 			if err != nil {
-				panic(err)
+				return fmt.Errorf("create consumer group: %w", err)
 			}
 			for consumerId := 1; uint64(consumerId) <= uint64(consumersForStream); consumerId++ {
 				consumername := fmt.Sprintf("streamconsumer:%s:%d", groupname, consumerId)
 				err = client.Do(ctx, client.B().XgroupCreateconsumer().Key(keyname).Group(groupname).Consumer(consumername).Build()).Error()
+				if err != nil {
+					return fmt.Errorf("create consumer: %w", err)
+				}
 				bar.Add(1)
 			}
 			client.Close()
@@ -122,15 +157,16 @@ var consumerCmd = &cobra.Command{
 		endT := time.Now()
 		durationSetup := endT.Sub(startT)
 		fmt.Printf("Finished setting up the consumer groups after %f seconds.\n", durationSetup.Seconds())
-		fmt.Printf("Starting all consumer go-routines. On total we will have %d connections.\n", progressSize)
+		fmt.Printf("Starting all consumer go-routines. On total we will have %d consumer routines.\n", progressSize)
 		bar = progressbar.Default(int64(progressSize))
 		// listen for C-c
 		c := make(chan os.Signal, 1)
 		signal.Notify(c, os.Interrupt)
+		defer signal.Stop(c)
 		startT = time.Now()
 		for streamId := 1; int64(streamId) <= keyspaceLen; streamId++ {
 			consumersForStream := consumersPerStream[streamId-1]
-			connectionStr := fmt.Sprintf("%s:%d", ips[rand.Int63n(int64(len(ips)))], port)
+			connectionStr := net.JoinHostPort(ips[randSource.Int63n(int64(len(ips)))].String(), strconv.Itoa(port))
 			keyname := fmt.Sprintf("%s%d", streamPrefix, streamId)
 			groupname := fmt.Sprintf("streamgroup:%s%d", streamPrefix, streamId)
 			if verbose {
@@ -138,13 +174,16 @@ var consumerCmd = &cobra.Command{
 			}
 
 			blockingPoolSize := int(consumersForStream)
-			client := getClientWithOptions(connectionStr, auth, blockingPoolSize, readBufferEachConn, writeBufferEachConn, clientKeepAlive)
+			client, err := transport.getClientWithOptions(connectionStr, auth, blockingPoolSize, readBufferEachConn, writeBufferEachConn, clientKeepAlive)
+			if err != nil {
+				return fmt.Errorf("connect: %w", err)
+			}
+			clients = append(clients, client)
 
-			defer client.Close()
 			for consumerId := 1; uint64(consumerId) <= uint64(consumersForStream); consumerId++ {
 				consumername := fmt.Sprintf("streamconsumer:%s:%d", groupname, consumerId)
 				wg.Add(1)
-				go benchmarkConsumerRoutine(client, c, datapointsChan, &wg, keyname, groupname, consumername, readBlockMs, readCount, useRateLimiter, rateLimiter)
+				go benchmarkConsumerRoutine(ctx, client, datapointsChan, &wg, keyname, groupname, consumername, readBlockMs, readCount, useRateLimiter, rateLimiter)
 				bar.Add(1)
 			}
 
@@ -153,8 +192,9 @@ var consumerCmd = &cobra.Command{
 		}
 		fmt.Printf("Finished starting all consumer go-routines.\n")
 		tick := time.NewTicker(time.Duration(client_update_tick) * time.Second)
+		defer tick.Stop()
 
-		closed, _, duration, totalMessages, messageRateTs, percentilesTs, cmdRateTs := updateCLI(tick, c, numberRequests, loop, datapointsChan)
+		_, _, duration, totalMessages, messageRateTs, percentilesTs, cmdRateTs := updateCLI(ctx, tick, c, numberRequests, loop, datapointsChan)
 		endT = time.Now()
 		messageRate := float64(totalMessages) / float64(duration.Seconds())
 		avgMs := float64(latencies.Mean()) / 1000.0
@@ -171,39 +211,40 @@ var consumerCmd = &cobra.Command{
 		fmt.Printf("    %9s %9s %9s %9s\n", "avg", "p50", "p95", "p99")
 		fmt.Printf("    %9.3f %9.3f %9.3f %9.3f\n", avgMs, p50IngestionMs, p95IngestionMs, p99IngestionMs)
 
-		testResult := NewTestResult("", uint(progressSize), 0)
+		testResult = NewTestResult("", uint(progressSize), uint64(rps))
 		testResult.FillDurationInfo(startT, endT, duration)
 		testResult.OverallClientLatencies = percentilesTs
 		testResult.OverallQueryRates = messageRateTs
 		testResult.CmdRateTs = cmdRateTs
 		_, overallLatencies := generateLatenciesMap(latencies, duration)
 		testResult.Totals = overallLatencies
-		saveJsonResult(testResult, jsonOutFile)
-		if closed {
-			return
-		}
+		testResult.Totals["commands"] = float64(totalCommands)
+		testResult.Totals["messages"] = float64(totalMessages)
+		testResult.Totals["errors"] = float64(totalErrors)
+		testResult.Totals["redis_errors"] = float64(totalRedisErrors)
+		testResult.SetUsedRandomSeed(seed)
+		return nil
 
 	},
 }
 
-func benchmarkConsumerRoutine(client rueidis.Client, c chan os.Signal, datapointsChan chan datapoint, wg *sync.WaitGroup, keyname, groupname, consumername string, readBlockMs, readCount int64, useRateLimiter bool, rateLimiter *rate.Limiter) {
+func benchmarkConsumerRoutine(ctx context.Context, client rueidis.Client, datapointsChan chan datapoint, wg *sync.WaitGroup, keyname, groupname, consumername string, readBlockMs, readCount int64, useRateLimiter bool, rateLimiter *rate.Limiter) {
 	defer wg.Done()
-	ctx := context.Background()
 	var startT time.Time
 	var endT time.Time
 
 	for {
 		select {
-		case <-c:
-			fmt.Println("\nreceived Ctrl-c on Consumer Routine - shutting down")
+		case <-ctx.Done():
 			return
 		default:
 			cmdsIssued := make([]int, 0, 1)
 			cmdsIssued = append(cmdsIssued, XREADGROUP)
 			processedEntries := 0
 			if useRateLimiter {
-				r := rateLimiter.ReserveN(time.Now(), int(1))
-				time.Sleep(r.Delay())
+				if err := rateLimiter.Wait(ctx); err != nil {
+					return
+				}
 			}
 			startT = time.Now()
 			res := client.Do(ctx, getXreadGroupCmd(client, groupname, consumername, readCount, readBlockMs, keyname))
@@ -212,6 +253,14 @@ func benchmarkConsumerRoutine(client rueidis.Client, c chan os.Signal, datapoint
 
 			if err != nil {
 				if err != rueidis.Nil {
+					if redisErr, ok := rueidis.IsRedisErr(err); !ok || !strings.HasPrefix(redisErr.Error(), "NOGROUP ") {
+						select {
+						case datapointsChan <- datapoint{false, endT.Sub(startT).Microseconds(), cmdsIssued, 0, isRedisError(err)}:
+						case <-ctx.Done():
+							return
+						}
+						continue
+					}
 					cmdsIssued = append(cmdsIssued, XGROUPCREATE)
 					cmdsIssued = append(cmdsIssued, XGROUPCREATECONSUMER)
 					cmdsIssued = append(cmdsIssued, XREADGROUP)
@@ -227,13 +276,21 @@ func benchmarkConsumerRoutine(client rueidis.Client, c chan os.Signal, datapoint
 				if found {
 					for _, xrangeEntry := range xrangeEntries {
 						cmdsIssued = append(cmdsIssued, XACK)
-						err = client.Do(ctx, client.B().Xack().Key(keyname).Group(groupname).Id(xrangeEntry.ID).Build()).Error()
-						processedEntries++
+						var acknowledged int64
+						acknowledged, err = client.Do(ctx, client.B().Xack().Key(keyname).Group(groupname).Id(xrangeEntry.ID).Build()).AsInt64()
+						if err != nil {
+							break
+						}
+						processedEntries += int(acknowledged)
 					}
 				}
 			}
 			duration := endT.Sub(startT)
-			datapointsChan <- datapoint{(err == nil || (err != nil && err == rueidis.Nil)), duration.Microseconds(), cmdsIssued, processedEntries}
+			select {
+			case datapointsChan <- datapoint{err == nil || err == rueidis.Nil, duration.Microseconds(), cmdsIssued, processedEntries, isRedisError(err)}:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 }
@@ -241,7 +298,7 @@ func benchmarkConsumerRoutine(client rueidis.Client, c chan os.Signal, datapoint
 func getXreadGroupCmd(client rueidis.Client, groupname string, consumername string, readCount int64, readBlockMs int64, keyname string) rueidis.Completed {
 	cmd := client.B().Xreadgroup().Group(groupname, consumername).Count(readCount)
 	if readBlockMs >= 0 {
-		cmd.Block(readBlockMs)
+		return cmd.Block(readBlockMs).Streams().Key(keyname).Id(">").Build()
 	}
 	xreadGroupCompletedCmd := cmd.Streams().Key(keyname).Id(">")
 	return xreadGroupCompletedCmd.Build()
@@ -249,7 +306,7 @@ func getXreadGroupCmd(client rueidis.Client, groupname string, consumername stri
 
 func init() {
 	rootCmd.AddCommand(consumerCmd)
-	consumerCmd.PersistentFlags().Int64("stream-read-block-ms", -1, "Block the client for this amount of milliseconds. If 0 will return immediatelly.")
+	consumerCmd.PersistentFlags().Int64("stream-read-block-ms", -1, "Block the client for this amount of milliseconds. If 0 blocks indefinitely; negative disables blocking.")
 	consumerCmd.PersistentFlags().Uint64("consumers-per-stream-min", 5, "per stream consumer count min.")
 	consumerCmd.PersistentFlags().Uint64("consumers-per-stream-max", 50, "per stream consumer count max.")
 	consumerCmd.PersistentFlags().Int64("stream-read-count", 1, "per command count of messages to be read.")
